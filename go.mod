@@ -1,6 +1,6 @@
 module github.com/MingYuan0415/mt-server
 
-go 1.26.8
+go 1.26.12
 
 require golang.org/x/crypto v0.56.0
 
