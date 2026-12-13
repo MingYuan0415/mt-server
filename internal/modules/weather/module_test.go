@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/MingYuan0415/mt-server/internal/platform/auth"
+	"github.com/MingYuan0415/mt-server/internal/platform/httpapi"
 	"github.com/MingYuan0415/mt-server/internal/platform/location"
 )
 
@@ -288,7 +289,7 @@ func TestModuleLocalizesDisplayNamesBestEffort(t *testing.T) {
 		City: "深圳市", District: "南山区", Region: "广东省",
 	}}
 	module := NewModule(service, location.NewChangeLimiter(4, 5*time.Minute),
-		localizer, location.NewLocalizeLimiter(4, time.Minute, 4),
+		location.NewDisplayNames(localizer, location.NewLocalizeLimiter(4, time.Minute, 4)),
 		location.NewSource(nil, nil),
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	mux := http.NewServeMux()
@@ -328,7 +329,7 @@ func TestModuleFallsBackToRequestMetadataOnLocalizationFailure(t *testing.T) {
 	defer closeService(t, service)
 	localizer := &fakeLocalizer{err: errors.New("geo unavailable")}
 	module := NewModule(service, location.NewChangeLimiter(4, 5*time.Minute),
-		localizer, location.NewLocalizeLimiter(4, time.Minute, 4),
+		location.NewDisplayNames(localizer, location.NewLocalizeLimiter(4, time.Minute, 4)),
 		location.NewSource(nil, nil),
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	mux := http.NewServeMux()
@@ -363,7 +364,7 @@ func TestModuleSkipsLocalizationWhenBudgetIsExhausted(t *testing.T) {
 	}
 	release()
 	module := NewModule(service, location.NewChangeLimiter(4, 5*time.Minute),
-		localizer, limiter,
+		location.NewDisplayNames(localizer, limiter),
 		location.NewSource(nil, nil), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	mux := http.NewServeMux()
 	module.RegisterRoutes(mux)
@@ -385,6 +386,31 @@ func TestModuleSkipsLocalizationWhenBudgetIsExhausted(t *testing.T) {
 	}
 }
 
+func TestModuleIsolatesLocalizationPanicToOneRequest(t *testing.T) {
+	service := newTestService(&fakeProvider{fetch: successfulFetch(time.Now())}, 64)
+	defer closeService(t, service)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	localizer := &fakeLocalizer{panicValue: "provider panic", metadata: location.LocalizedMetadata{City: "City"}}
+	names := location.NewDisplayNames(localizer, location.NewLocalizeLimiter(2, time.Minute, 1))
+	module := NewModule(service, location.NewChangeLimiter(4, time.Minute), names, location.NewSource(nil, nil), logger)
+	mux := http.NewServeMux()
+	module.RegisterRoutes(mux)
+	handler := httpapi.RequestContext(logger, auth.New(testDeviceToken).Wrap(mux))
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, deviceRequest("/api/v1/weather/current"))
+	if recorder.Code != http.StatusInternalServerError || !strings.Contains(recorder.Body.String(), `"code":"internal_error"`) ||
+		strings.Contains(recorder.Body.String(), "provider panic") {
+		t.Fatal("localization panic must reach HTTP recovery without exposing the panic value")
+	}
+	localizer.panicValue = nil
+	recorder = httptest.NewRecorder()
+	handler.ServeHTTP(recorder, deviceRequest("/api/v1/weather/current"))
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"city":"City"`) {
+		t.Fatal("the next weather request must be able to localize the same point")
+	}
+}
+
 func TestModuleJoinsLocalizationBeforeReturningWeatherError(t *testing.T) {
 	provider := &fakeProvider{fetch: func(context.Context, Kind,
 		location.Point) (ProviderResult, error) {
@@ -398,7 +424,7 @@ func TestModuleJoinsLocalizationBeforeReturningWeatherError(t *testing.T) {
 		finished: finished,
 	}
 	module := NewModule(service, location.NewChangeLimiter(4, 5*time.Minute),
-		localizer, location.NewLocalizeLimiter(4, time.Minute, 4),
+		location.NewDisplayNames(localizer, location.NewLocalizeLimiter(4, time.Minute, 4)),
 		location.NewSource(nil, nil),
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	mux := http.NewServeMux()
@@ -430,7 +456,7 @@ func TestModuleBoundsLocalizationDelayForCachedWeather(t *testing.T) {
 		finished: finished,
 	}
 	module := NewModule(service, location.NewChangeLimiter(4, 5*time.Minute),
-		localizer, location.NewLocalizeLimiter(4, time.Minute, 4),
+		location.NewDisplayNames(localizer, location.NewLocalizeLimiter(4, time.Minute, 4)),
 		location.NewSource(nil, nil),
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	mux := http.NewServeMux()
@@ -479,7 +505,7 @@ func TestModuleRunsLocalizationConcurrentlyWithWeatherFetch(t *testing.T) {
 		started:  localizeStarted,
 	}
 	module := NewModule(service, location.NewChangeLimiter(4, 5*time.Minute),
-		localizer, location.NewLocalizeLimiter(4, time.Minute, 4),
+		location.NewDisplayNames(localizer, location.NewLocalizeLimiter(4, time.Minute, 4)),
 		location.NewSource(nil, nil), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	mux := http.NewServeMux()
 	module.RegisterRoutes(mux)
@@ -505,15 +531,19 @@ func TestModuleRunsLocalizationConcurrentlyWithWeatherFetch(t *testing.T) {
 }
 
 type fakeLocalizer struct {
-	metadata location.LocalizedMetadata
-	err      error
-	started  chan struct{}
-	blocked  chan struct{}
-	finished chan struct{}
+	metadata   location.LocalizedMetadata
+	err        error
+	panicValue any
+	started    chan struct{}
+	blocked    chan struct{}
+	finished   chan struct{}
 }
 
 func (f *fakeLocalizer) Localize(ctx context.Context,
 	_ location.Point) (location.LocalizedMetadata, error) {
+	if f.panicValue != nil {
+		panic(f.panicValue)
+	}
 	if f.started != nil {
 		close(f.started)
 	}
@@ -529,7 +559,7 @@ func (f *fakeLocalizer) Localize(ctx context.Context,
 
 func testDeviceHandlerWithSource(service *Service, capacity int, source *location.Source) http.Handler {
 	module := NewModule(service, location.NewChangeLimiter(capacity, 5*time.Minute),
-		nil, nil, source, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		nil, source, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	mux := http.NewServeMux()
 	module.RegisterRoutes(mux)
 	return auth.New(testDeviceToken).Wrap(mux)
@@ -650,7 +680,7 @@ func TestModuleLifecycle(t *testing.T) {
 	provider := &fakeProvider{fetch: successfulFetch(time.Now())}
 	service := newTestService(provider, 64)
 	module := NewModule(service, location.NewChangeLimiter(4, time.Minute),
-		nil, nil, location.NewSource(nil, nil), slog.Default())
+		nil, location.NewSource(nil, nil), slog.Default())
 	if module.Name() != "weather" || module.Start(context.Background()) != nil || module.Ready() != nil {
 		t.Fatal("unexpected module lifecycle result")
 	}
@@ -663,7 +693,7 @@ func TestModuleLifecycle(t *testing.T) {
 
 func testDeviceHandler(service *Service, capacity int) http.Handler {
 	module := NewModule(service, location.NewChangeLimiter(capacity, 5*time.Minute),
-		nil, nil, location.NewSource(nil, nil),
+		nil, location.NewSource(nil, nil),
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	mux := http.NewServeMux()
 	module.RegisterRoutes(mux)
@@ -677,4 +707,34 @@ func deviceRequest(path string) *http.Request {
 	request.Header.Set(location.HeaderLongitude, "114.0579")
 	request.Header.Set(location.HeaderProvider, "ipinfo")
 	return request
+}
+
+func TestKnownLocationHintSkipsOnlyMatchingDisplayLookup(t *testing.T) {
+	provider := &fakeProvider{fetch: successfulFetch(time.Now())}
+	service := newTestService(provider, 64)
+	defer closeService(t, service)
+	source := location.NewSource(nil, nil)
+	names := location.NewDisplayNames(&fakeLocalizer{metadata: location.LocalizedMetadata{City: "City"}}, location.NewLocalizeLimiter(1, time.Minute, 1))
+	module := NewModule(service, location.NewChangeLimiter(4, time.Minute), names, source, slog.Default())
+	mux := http.NewServeMux()
+	module.RegisterRoutes(mux)
+	handler := auth.New(testDeviceToken).Wrap(mux)
+	request := deviceRequest("/api/v1/weather/current")
+	request.Header.Set(location.HeaderProvider, "android")
+	point, _, err := source.EffectivePoint(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{point.Key, "aaaaaaaaaaaaaaaa"} {
+		request.Header.Set("X-MT-Known-Location-Key", key)
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		var body struct{ Location PublicLocation }
+		if recorder.Code != http.StatusOK || json.Unmarshal(recorder.Body.Bytes(), &body) != nil || body.Location.LocationKey != point.Key {
+			t.Fatal("hint changed weather identity")
+		}
+		if (body.Location.City == "City") != (key != point.Key) {
+			t.Fatal("only a matching hint can skip a lookup")
+		}
+	}
 }

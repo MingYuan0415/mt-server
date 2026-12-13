@@ -306,7 +306,7 @@ func testLocationHandler(resolver location.Resolver) http.Handler {
 }
 
 func testLocationHandlerWithSource(source *location.Source) http.Handler {
-	module := NewModule(source, nil, nil)
+	module := NewModule(source, nil)
 	mux := http.NewServeMux()
 	module.RegisterRoutes(mux)
 	return auth.New(testDeviceToken).Wrap(mux)
@@ -315,7 +315,7 @@ func testLocationHandlerWithSource(source *location.Source) http.Handler {
 func testLocationHandlerWithLocalizer(resolver location.Resolver,
 	localizer location.Localizer, limiter *location.LocalizeLimiter) http.Handler {
 	source := location.NewSource(location.NewIPExtractor("", nil), resolver)
-	module := NewModule(source, localizer, limiter)
+	module := NewModule(source, location.NewDisplayNames(localizer, limiter))
 	mux := http.NewServeMux()
 	module.RegisterRoutes(mux)
 	return auth.New(testDeviceToken).Wrap(mux)

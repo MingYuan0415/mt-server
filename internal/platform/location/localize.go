@@ -140,3 +140,66 @@ func (l *LocalizeLimiter) Retain(deviceIDs []string) {
 		}
 	}
 }
+
+// DisplayNames coalesces concurrent lookups within one provider runtime.
+// Completed results are never retained. Each caller overlays its own metadata.
+type DisplayNames struct {
+	provider Localizer
+	limiter  *LocalizeLimiter
+	mu       sync.Mutex
+	active   map[string]*lookup
+}
+
+type lookup struct {
+	done       chan struct{}
+	result     LocalizedMetadata
+	ownerEnded bool
+}
+
+// NewDisplayNames binds a provider (including its language) to the shared budget.
+func NewDisplayNames(provider Localizer, limiter *LocalizeLimiter) *DisplayNames {
+	return &DisplayNames{provider: provider, limiter: limiter, active: make(map[string]*lookup)}
+}
+
+// Lookup charges only the upstream caller. Its handler owns the provider call
+// until completion, so runtime shutdown cannot race a detached goroutine.
+func (d *DisplayNames) Lookup(ctx context.Context, deviceID string, point Point) LocalizedMetadata {
+	key := point.CacheKey()
+	for {
+		d.mu.Lock()
+		if pending := d.active[key]; pending != nil {
+			d.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return LocalizedMetadata{}
+			case <-pending.done:
+				if pending.ownerEnded && ctx.Err() == nil {
+					continue
+				}
+				return pending.result
+			}
+		}
+		release, ok := d.limiter.Try(deviceID)
+		if !ok {
+			d.mu.Unlock()
+			return LocalizedMetadata{}
+		}
+		pending := &lookup{done: make(chan struct{})}
+		d.active[key] = pending
+		d.mu.Unlock()
+		defer func() {
+			d.mu.Lock()
+			release()
+			delete(d.active, key)
+			close(pending.done)
+			d.mu.Unlock()
+		}()
+		metadata, err := d.provider.Localize(ctx, Point{Latitude: point.Latitude, Longitude: point.Longitude})
+		if err == nil {
+			pending.result = metadata
+		} else {
+			pending.ownerEnded = ctx.Err() != nil
+		}
+		return pending.result
+	}
+}

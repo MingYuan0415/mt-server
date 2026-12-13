@@ -1,9 +1,12 @@
 package location
 
 import (
+	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -223,4 +226,157 @@ func TestLocalizeLimiterConcurrentUse(t *testing.T) {
 		}()
 	}
 	group.Wait()
+}
+
+type lookupFunc func(context.Context, Point) (LocalizedMetadata, error)
+
+func (f lookupFunc) Localize(ctx context.Context, p Point) (LocalizedMetadata, error) {
+	return f(ctx, p)
+}
+
+func TestDisplayNamesSharesOnlyInFlightLookups(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		gate := make(chan struct{})
+		names := NewDisplayNames(lookupFunc(func(ctx context.Context, p Point) (LocalizedMetadata, error) {
+			calls.Add(1)
+			if p.City != "" {
+				t.Error("caller metadata must remain private")
+			}
+			select {
+			case <-ctx.Done():
+				return LocalizedMetadata{}, ctx.Err()
+			case <-gate:
+			}
+			return LocalizedMetadata{City: "City"}, nil
+		}), NewLocalizeLimiter(2, time.Minute, 1))
+		result := make(chan LocalizedMetadata, 3)
+		point := Point{City: "private"}
+		go func() { result <- names.Lookup(t.Context(), "one", point) }()
+		synctest.Wait()
+		go func() { result <- names.Lookup(t.Context(), "one", point) }()
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() { result <- names.Lookup(ctx, "two", point) }()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		if len(result) != 1 || (<-result).City != "" {
+			t.Fatal("canceled waiter should return independently")
+		}
+		close(gate)
+		if (<-result).City != "City" || (<-result).City != "City" || calls.Load() != 1 {
+			t.Fatal("overlapping lookups must share a slot and budget")
+		}
+		if names.Lookup(t.Context(), "one", point).City != "City" || calls.Load() != 2 {
+			t.Fatal("completed result must not be cached")
+		}
+		if names.Lookup(t.Context(), "one", point).City != "" {
+			t.Fatal("budget exhausted")
+		}
+	})
+}
+
+func TestDisplayNamesCanceledOwnerReleasesWaiter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		names := NewDisplayNames(lookupFunc(func(call context.Context, p Point) (LocalizedMetadata, error) {
+			if call == ctx {
+				<-call.Done()
+				return LocalizedMetadata{}, call.Err()
+			}
+			return LocalizedMetadata{City: "City"}, nil
+		}), NewLocalizeLimiter(1, time.Minute, 1))
+		go names.Lookup(ctx, "owner", Point{})
+		synctest.Wait()
+		result := make(chan LocalizedMetadata, 1)
+		go func() { result <- names.Lookup(t.Context(), "waiter", Point{}) }()
+		synctest.Wait()
+		cancel()
+		if (<-result).City != "City" {
+			t.Fatal("canceled owner must not suppress another device")
+		}
+	})
+}
+
+func TestDisplayNamesLateWaiterRetriesAfterOwnerDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		names := NewDisplayNames(lookupFunc(func(ctx context.Context, point Point) (LocalizedMetadata, error) {
+			if calls.Add(1) == 1 {
+				<-ctx.Done()
+				return LocalizedMetadata{}, ctx.Err()
+			}
+			return LocalizedMetadata{City: "City"}, nil
+		}), NewLocalizeLimiter(1, time.Minute, 1))
+		owner, stopOwner := context.WithTimeout(t.Context(), LocalizationTimeout)
+		defer stopOwner()
+		go names.Lookup(owner, "owner", Point{})
+		synctest.Wait()
+		time.Sleep(LocalizationTimeout - 100*time.Millisecond)
+		waiter, stopWaiter := context.WithTimeout(t.Context(), LocalizationTimeout)
+		defer stopWaiter()
+		result := names.Lookup(waiter, "waiter", Point{})
+		if result.City != "City" || waiter.Err() != nil || calls.Load() != 2 {
+			t.Fatal("a late waiter must retry within its own deadline")
+		}
+		if names.Lookup(waiter, "waiter", Point{}).City != "" || calls.Load() != 2 {
+			t.Fatal("the replacement lookup must consume the waiter's budget")
+		}
+	})
+}
+
+func TestDisplayNamesSharesProviderTimeoutWhileOwnerIsLive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		gate := make(chan struct{})
+		names := NewDisplayNames(lookupFunc(func(context.Context, Point) (LocalizedMetadata, error) {
+			calls.Add(1)
+			<-gate
+			return LocalizedMetadata{}, context.DeadlineExceeded
+		}), NewLocalizeLimiter(1, time.Minute, 1))
+		go names.Lookup(t.Context(), "owner", Point{})
+		synctest.Wait()
+		result := make(chan LocalizedMetadata, 1)
+		go func() { result <- names.Lookup(t.Context(), "waiter", Point{}) }()
+		synctest.Wait()
+		close(gate)
+		if <-result != (LocalizedMetadata{}) || calls.Load() != 1 {
+			t.Fatal("an upstream timeout must not trigger another lookup for each waiter")
+		}
+	})
+}
+
+func TestDisplayNamesPanicReleasesWaiterAndSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := make(chan struct{})
+		var calls atomic.Int32
+		names := NewDisplayNames(lookupFunc(func(context.Context, Point) (LocalizedMetadata, error) {
+			if calls.Add(1) == 1 {
+				<-gate
+				panic("provider panic")
+			}
+			return LocalizedMetadata{City: "City"}, nil
+		}), NewLocalizeLimiter(1, time.Minute, 1))
+		recovered := make(chan any, 1)
+		go func() {
+			defer func() { recovered <- recover() }()
+			names.Lookup(t.Context(), "owner", Point{})
+		}()
+		synctest.Wait()
+		waiter, cancel := context.WithTimeout(t.Context(), LocalizationTimeout)
+		defer cancel()
+		result := make(chan LocalizedMetadata, 1)
+		go func() { result <- names.Lookup(waiter, "waiter", Point{}) }()
+		synctest.Wait()
+		close(gate)
+		if <-recovered != "provider panic" {
+			t.Fatal("the owner must propagate the provider panic")
+		}
+		if <-result != (LocalizedMetadata{}) || waiter.Err() != nil {
+			t.Fatal("a panic must wake waiters immediately with fallback metadata")
+		}
+		if names.Lookup(waiter, "waiter", Point{}).City != "City" || calls.Load() != 2 {
+			t.Fatal("a panic must free the slot and remove the in-flight lookup")
+		}
+	})
 }

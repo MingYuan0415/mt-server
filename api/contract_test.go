@@ -243,6 +243,9 @@ func checkLocationParameters(t *testing.T, document map[string]any,
 		"X-MT-Location-Country\x00header",
 		"X-MT-Location-Timezone\x00header",
 	}
+	if strings.HasPrefix(label, "weather path ") {
+		expected = append(expected, "X-MT-Known-Location-Key\x00header")
+	}
 	for _, key := range expected {
 		if !got[key] {
 			t.Errorf("%s is missing location header %q", label, key)

@@ -41,6 +41,9 @@
           },
           {
             "$ref": "#/components/parameters/LocationTimezone"
+          },
+          {
+            "$ref": "#/components/parameters/KnownLocationKey"
           }
         ],
         "responses": {
@@ -119,6 +122,9 @@
           },
           {
             "$ref": "#/components/parameters/LocationTimezone"
+          },
+          {
+            "$ref": "#/components/parameters/KnownLocationKey"
           }
         ],
         "responses": {
@@ -197,6 +203,9 @@
           },
           {
             "$ref": "#/components/parameters/LocationTimezone"
+          },
+          {
+            "$ref": "#/components/parameters/KnownLocationKey"
           }
         ],
         "responses": {
@@ -275,6 +284,9 @@
           },
           {
             "$ref": "#/components/parameters/LocationTimezone"
+          },
+          {
+            "$ref": "#/components/parameters/KnownLocationKey"
           }
         ],
         "responses": {
@@ -414,6 +426,16 @@
   },
   "components": {
     "parameters": {
+      "KnownLocationKey": {
+        "name": "X-MT-Known-Location-Key",
+        "in": "header",
+        "required": false,
+        "description": "Send the location_key only when the current display name is already available. A match skips display localization without changing weather selection.",
+        "schema": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{16}$"
+        }
+      },
       "LocationLatitude": {
         "name": "X-MT-Location-Latitude",
         "in": "header",

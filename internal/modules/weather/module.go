@@ -15,22 +15,17 @@ import (
 
 // Module exposes the weather service through the shared module lifecycle.
 type Module struct {
-	service         *Service
-	limiter         *location.ChangeLimiter
-	localizer       location.Localizer
-	localizeLimiter *location.LocalizeLimiter
-	source          *location.Source
-	logger          *slog.Logger
+	service *Service
+	limiter *location.ChangeLimiter
+	names   *location.DisplayNames
+	source  *location.Source
+	logger  *slog.Logger
 }
 
-// NewModule constructs the weather HTTP module. localizer and localizeLimiter
-// are optional; display localization runs only when both are present,
-// otherwise the request metadata is returned unchanged.
-func NewModule(service *Service, limiter *location.ChangeLimiter,
-	localizer location.Localizer, localizeLimiter *location.LocalizeLimiter,
+// NewModule constructs the weather HTTP module with optional display localization.
+func NewModule(service *Service, limiter *location.ChangeLimiter, names *location.DisplayNames,
 	source *location.Source, logger *slog.Logger) *Module {
-	return &Module{service: service, limiter: limiter, localizer: localizer,
-		localizeLimiter: localizeLimiter, source: source, logger: logger}
+	return &Module{service: service, limiter: limiter, names: names, source: source, logger: logger}
 }
 
 // Name returns the health registry name.
@@ -91,22 +86,39 @@ func (m *Module) handle(kind Kind) http.HandlerFunc {
 		// The goroutine is always joined before the handler returns so a
 		// runtime swap can never close the provider while the lookup is in
 		// flight.
-		var localized chan localizedResult
+		type lookupResult struct {
+			metadata   location.LocalizedMetadata
+			panicValue any
+		}
+		var localized chan lookupResult
 		var cancelLocalize context.CancelFunc
-		if m.localizer != nil && m.localizeLimiter != nil {
+		// The hint can only skip a display lookup. The effective point always comes from the source.
+		if m.names != nil && r.Header.Get("X-MT-Known-Location-Key") != point.Key {
 			localizeCtx, cancel := context.WithTimeout(r.Context(), location.LocalizationTimeout)
 			cancelLocalize = cancel
-			localized = make(chan localizedResult, 1)
+			localized = make(chan lookupResult, 1)
 			go func() {
-				localized <- m.localizeAttempt(localizeCtx, principal.DeviceID, point)
+				var result lookupResult
+				defer func() {
+					result.panicValue = recover()
+					localized <- result
+				}()
+				result.metadata = m.names.Lookup(localizeCtx, principal.DeviceID, point)
 			}()
 		}
 		envelope, err := m.service.Get(r.Context(), kind, point)
-		if err != nil {
-			if cancelLocalize != nil {
+		if cancelLocalize != nil {
+			if err != nil {
 				cancelLocalize()
-				<-localized
 			}
+			result := <-localized
+			cancelLocalize()
+			if result.panicValue != nil {
+				panic(result.panicValue)
+			}
+			point, _ = location.ApplyLocalized(point, result.metadata)
+		}
+		if err != nil {
 			status := http.StatusServiceUnavailable
 			code := "weather_unavailable"
 			message := "weather data is temporarily unavailable"
@@ -120,11 +132,6 @@ func (m *Module) handle(kind Kind) http.HandlerFunc {
 			httpapi.WriteError(w, r, status, code, message)
 			return
 		}
-		if cancelLocalize != nil {
-			value := <-localized
-			cancelLocalize()
-			point, _ = location.ApplyLocalized(point, value.metadata)
-		}
 		envelope.Location = PublicLocation{
 			City: point.City, District: point.District, Region: point.Region,
 			Country: point.Country, Timezone: point.Timezone, Source: point.Source,
@@ -132,26 +139,4 @@ func (m *Module) handle(kind Kind) http.HandlerFunc {
 		}
 		httpapi.WriteJSON(w, http.StatusOK, envelope)
 	}
-}
-
-type localizedResult struct {
-	metadata location.LocalizedMetadata
-}
-
-func (m *Module) localizeAttempt(ctx context.Context, deviceID string,
-	point location.Point) localizedResult {
-	if m.localizeLimiter != nil {
-		release, ok := m.localizeLimiter.Try(deviceID)
-		if !ok {
-			return localizedResult{}
-		}
-		defer release()
-	}
-	metadata, err := m.localizer.Localize(ctx, point)
-	if err != nil {
-		m.logger.Debug("display localization failed, using request metadata",
-			"request_id", httpapi.RequestID(ctx), "error", err)
-		return localizedResult{}
-	}
-	return localizedResult{metadata: metadata}
 }

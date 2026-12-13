@@ -87,7 +87,7 @@ curl https://api.example.com/api/v1/weather/current \
 
 `GET /api/v1/location` 返回将用于天气请求的位置（显式头优先，否则为 IP 推断结果），只包含城市、可选区县、地区、国家、时区、来源、提供方、精度、可选 `accuracy_radius_km` 和 `location_key`，从不返回 IP 或坐标。`location_key` 是由服务端从归一化后的两位小数坐标确定性派生的 16 位小写十六进制不透明标识，不直接包含坐标或 IP，同一位置恒定，位置变化时变化；它不是密码学匿名化，仅作为位置作用域身份比较的依据（显示字段仅供展示）。设备可在无 GPS 时用该端点获取自身所在城市，再决定是否需要显式位置头。
 
-配置 QWeather 后，天气与位置响应的显示名称会尽力本地化为中文（通过 GeoAPI 按归一化坐标反查，`city` 为城市名、新增 `district` 区县字段、`region`/`timezone` 覆盖，`country` 保持 ISO 代码）。本地化实时查询、不做缓存：失败、超时或超出每设备调用预算时回退请求自身名称，天气可用性不受影响；`/api/v1/location` 仅在本地化成功且确有显示字段被覆盖时附带 `localization` 归属对象，展示名称的界面需可见署名 QWeather。海外地点可能按当地官方语言或英文回退。
+配置 QWeather 后，天气与位置响应的显示名称会尽力本地化为中文（通过 GeoAPI 按归一化坐标反查，`city` 为城市名、新增 `district` 区县字段、`region`/`timezone` 覆盖，`country` 保持 ISO 代码）。天气请求可用 `X-MT-Known-Location-Key` 表明已有地名。服务端只在地点键匹配时跳过反查，同时到达的同坐标查询共享一次调用，结果不缓存。失败、超时或超出每设备调用预算时回退请求自身名称，天气可用性不受影响；`/api/v1/location` 仅在本地化成功且确有显示字段被覆盖时附带 `localization` 归属对象，展示名称的界面需可见署名 QWeather。海外地点可能按当地官方语言或英文回退。
 
 天气接口在缺少全部位置头且未配置推断时返回 `400 location_required`，非法内容返回 `400 invalid_location`，位置变化超限返回 `429 location_rate_limited`；`/api/v1/location` 对无位置头且无推断请求返回 `503 location_unavailable`。完整请求、响应和错误契约见 [`api/openapi.json`](api/openapi.json)。
 

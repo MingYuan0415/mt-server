@@ -245,8 +245,9 @@ func (m *RuntimeManager) Prepare(value state.State) (platform.PreparedChange, er
 		return nil, err
 	}
 	service := weather.NewService(provider, m.logger, options)
-	module := weather.NewModule(service, m.limiter, provider, m.localizeLimiter, m.source, m.logger)
-	locationModule := locationmod.NewModule(m.source, provider, m.localizeLimiter)
+	names := location.NewDisplayNames(provider, m.localizeLimiter)
+	module := weather.NewModule(service, m.limiter, names, m.source, m.logger)
+	locationModule := locationmod.NewModule(m.source, names)
 	apiMux := http.NewServeMux()
 	module.RegisterRoutes(apiMux)
 	locationModule.RegisterRoutes(apiMux)

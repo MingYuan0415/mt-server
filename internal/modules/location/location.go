@@ -45,16 +45,13 @@ type Response struct {
 
 // Module exposes the device location API through the shared module lifecycle.
 type Module struct {
-	source          *location.Source
-	localizer       location.Localizer
-	localizeLimiter *location.LocalizeLimiter
+	source *location.Source
+	names  *location.DisplayNames
 }
 
-// NewModule constructs the location HTTP module. localizer and
-// localizeLimiter are optional; localization runs only when both are present.
-func NewModule(source *location.Source, localizer location.Localizer,
-	localizeLimiter *location.LocalizeLimiter) *Module {
-	return &Module{source: source, localizer: localizer, localizeLimiter: localizeLimiter}
+// NewModule constructs the location HTTP module with optional display localization.
+func NewModule(source *location.Source, names *location.DisplayNames) *Module {
+	return &Module{source: source, names: names}
 }
 
 // Name returns the health registry name.
@@ -105,26 +102,17 @@ func (m *Module) handle(w http.ResponseWriter, r *http.Request) {
 		},
 		AccuracyRadiusKm: resolved.AccuracyKm,
 	}
-	if m.localizer != nil && m.localizeLimiter != nil {
-		release, ok := m.localizeLimiter.Try(principal.DeviceID)
-		if ok {
-			defer release()
-			ctx, cancel := context.WithTimeout(r.Context(), location.LocalizationTimeout)
-			metadata, localizeErr := m.localizer.Localize(ctx, point)
-			cancel()
-			if localizeErr == nil {
-				point, changed := location.ApplyLocalized(point, metadata)
-				if changed {
-					response.Location = PublicLocation{
-						City: point.City, District: point.District, Region: point.Region,
-						Country: point.Country, Timezone: point.Timezone, Source: point.Source,
-						Provider: point.Provider, Precision: point.Precision, LocationKey: point.Key,
-					}
-					response.Localization = &Localization{
-						ID: "qweather", Name: "QWeather",
-						AttributionURL: "https://www.qweather.com/",
-					}
-				}
+	if m.names != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), location.LocalizationTimeout)
+		metadata := m.names.Lookup(ctx, principal.DeviceID, point)
+		cancel()
+		if localized, changed := location.ApplyLocalized(point, metadata); changed {
+			response.Location.City = localized.City
+			response.Location.District = localized.District
+			response.Location.Region = localized.Region
+			response.Location.Timezone = localized.Timezone
+			response.Localization = &Localization{
+				ID: "qweather", Name: "QWeather", AttributionURL: "https://www.qweather.com/",
 			}
 		}
 	}

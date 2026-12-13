@@ -111,7 +111,7 @@ volumes:
 配置 QWeather 后，天气四个接口和 `GET /api/v1/location` 会尽力把显示名称本地化为中文：活动 Provider 通过 GeoAPI 城市搜索（`/geo/v2/city/lookup?location=经度,纬度&number=1&lang=zh`）按归一化后的两位小数坐标反查，`adm2` 映射为 `city`（缺少时回退到 `name`）、`name` 映射为新增的 `district` 区县字段、`adm1` 映射为 `region`、`tz` 映射为 `timezone`，`country` 保持 ISO 代码。坐标以两位小数精度发送，请求不携带、不记录或返回更高精度的原始坐标。
 
 - 这是尽力而为的显示增强：GeoAPI 失败、超时（3 秒）、每设备调用预算（容量 20、每 5 分钟恢复 1）或全局 4 个在途上限耗尽时，响应回退设备头、Cloudflare 头或 GeoLite2 返回的名称，天气可用性不受影响。
-- GeoAPI 数据按 QWeather 许可不缓存、不批量存储；每次请求实时查询，并按次计费。频繁轮询天气接口的设备会持续产生 GeoAPI 调用，请结合设备流量评估费用。
+- GeoAPI 数据按 QWeather 许可不缓存、不批量存储；已取得地名的设备可在天气请求中用 `X-MT-Known-Location-Key` 携带对应地点键，服务端匹配成功时跳过反查。并发的同地点查询合并，按实际上游调用计费。频繁轮询天气接口的设备会持续产生 GeoAPI 调用，请结合设备流量评估费用。
 - `lang=zh` 只保证有中文覆盖的地点返回中文；海外地点可能按官方语言或英文回退。IP 推断本身只有城市级精度，反查结果可能与设备实际位置略有偏差。
 - `GET /api/v1/location` 仅在本地化成功且确有显示字段被覆盖时返回可选 `localization` 对象（QWeather 与官网链接）；展示位置名称的设备/界面必须可见署名，天气响应的 QWeather 归属在 `source` 中。
 - 本地化失败不会打开天气熔断：GeoAPI 返回的 `401/403` 或 `429`（HTTP 状态或响应体代码）只回退名称，不影响天气可用性。
